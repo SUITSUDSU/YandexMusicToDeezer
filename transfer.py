@@ -8,6 +8,7 @@
 import csv
 import io
 import json
+import os
 import re
 import secrets
 import threading
@@ -179,15 +180,16 @@ class Deezer:
             fallback = fallback or match
         return fallback, False
 
-    def create_playlist(self, title, ids):
-        first, rest = ids[:50], ids[50:]
-        playlist = self.gw("playlist.create", {
+    def create_playlist(self, title, first_track_id):
+        # Создаём плейлист сразу с первым найденным треком.
+        return self.gw("playlist.create", {
             "title": title, "description": "Из Яндекс Музыки", "status": 0,
-            "songs": [[i, 0] for i in first]})
-        for i in range(0, len(rest), 50):
-            self.gw("playlist.addSongs", {
-                "playlist_id": playlist, "offset": -1,
-                "songs": [[x, 0] for x in rest[i:i + 50]]})
+            "songs": [[first_track_id, 0]]})
+
+    def add_playlist_track(self, playlist_id, track_id):
+        self.gw("playlist.addSongs", {
+            "playlist_id": playlist_id, "offset": -1,
+            "songs": [[track_id, 0]]})
 
     def like(self, track_id):
         try:
@@ -199,54 +201,129 @@ class Deezer:
 
 # ---------- Перенос ----------
 state = {"running": False, "log": [], "report": []}
+PROGRESS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "transfer_progress.json")
+
+
+def load_progress():
+    try:
+        with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {"liked_done": [], "playlists": {}}
+    except (OSError, ValueError):
+        return {"liked_done": [], "playlists": {}}
+
+
+def save_progress(progress):
+    # Атомарная запись: при аварийном завершении старый файл прогресса сохранится.
+    temp = PROGRESS_FILE + ".tmp"
+    with open(temp, "w", encoding="utf-8") as f:
+        json.dump(progress, f, ensure_ascii=False, indent=2)
+    os.replace(temp, PROGRESS_FILE)
 
 
 def log(message):
     state["log"].append(message)
 
 
-def match_all(deezer, name, tracks):
-    ids = []
-    for n, track in enumerate(tracks, 1):
-        label = f'{", ".join(track["artists"])} — {track["title"]} {track["version"]}'.strip()
+def track_label(track):
+    return f'{", ".join(track["artists"])} — {track["title"]} {track["version"]}'.strip()
+
+
+def transfer_likes(deezer, tracks, dry_run, progress):
+    done = set(progress.setdefault("liked_done", []))
+    ids_added_this_run = set()
+    total = len(tracks)
+    log(f"Избранное: найдено в Яндекс Музыке {total} треков. Начинаю поиск и перенос по одному.")
+
+    # Яндекс отдаёт новые треки первыми. Обратный порядок сохраняет прежнюю логику сортировки.
+    order = list(range(total - 1, -1, -1))
+    processed = 0
+    for index in order:
+        if str(index) in done:
+            processed += 1
+            continue
+        track = tracks[index]
         match, exact = deezer.find(track)
         if not match:
-            state["report"].append([name, label, "не найден", ""])
+            state["report"].append(["Мне нравится", track_label(track), "не найден", ""])
         else:
-            if match["id"] not in ids:
-                ids.append(match["id"])
+            track_id = str(match["id"])
             if not exact:
-                state["report"].append(
-                    [name, label, "проверьте", f'{match["artist"]["name"]} — {match["title"]}'])
-        if n % 20 == 0 or n == len(tracks):
-            log(f"{name}: обработано {n} из {len(tracks)}")
-    log(f"{name}: найдено {len(ids)} из {len(tracks)}")
-    return ids
+                state["report"].append(["Мне нравится", track_label(track), "проверьте",
+                                        f'{match["artist"]["name"]} — {match["title"]}'])
+            if not dry_run and track_id not in ids_added_this_run:
+                deezer.like(track_id)
+                ids_added_this_run.add(track_id)
+                time.sleep(0.2)
+        done.add(str(index))
+        progress["liked_done"] = sorted(done, key=int)
+        if not dry_run:
+            save_progress(progress)
+        processed += 1
+        if processed % 20 == 0 or processed == total:
+            log(f"Избранное: обработано {processed} из {total}; добавлено за этот запуск: {len(ids_added_this_run)}")
+    log(f"Избранное: обработка завершена. Новых добавлений за этот запуск: {len(ids_added_this_run)}")
+
+
+def transfer_playlists(deezer, playlists, dry_run, progress):
+    saved = progress.setdefault("playlists", {})
+    for title, tracks in playlists:
+        # Ключ включает количество треков, чтобы отличать изменившуюся версию плейлиста.
+        key = f"{title}::{len(tracks)}"
+        item = saved.setdefault(key, {"playlist_id": None, "processed": [], "added_ids": []})
+        processed_indices = set(item.get("processed", []))
+        added_ids = set(str(x) for x in item.get("added_ids", []))
+        total = len(tracks)
+        log(f"Плейлист «{title}»: {total} треков. Поиск и добавление выполняются по ходу.")
+
+        for index, track in enumerate(tracks):
+            if index in processed_indices:
+                continue
+            match, exact = deezer.find(track)
+            if not match:
+                state["report"].append([title, track_label(track), "не найден", ""])
+            else:
+                track_id = str(match["id"])
+                if not exact:
+                    state["report"].append([title, track_label(track), "проверьте",
+                                            f'{match["artist"]["name"]} — {match["title"]}'])
+                if not dry_run and track_id not in added_ids:
+                    if item.get("playlist_id") is None:
+                        item["playlist_id"] = deezer.create_playlist(title, track_id)
+                        log(f"Создан плейлист «{title}» в Deezer.")
+                    else:
+                        deezer.add_playlist_track(item["playlist_id"], track_id)
+                    added_ids.add(track_id)
+                    item["added_ids"] = sorted(added_ids)
+                    time.sleep(0.15)
+            processed_indices.add(index)
+            item["processed"] = sorted(processed_indices)
+            if not dry_run:
+                save_progress(progress)
+            if (index + 1) % 20 == 0 or index + 1 == total:
+                log(f"«{title}»: обработано {index + 1} из {total}; добавлено {len(added_ids)}")
+        if not dry_run and item.get("playlist_id") is not None:
+            log(f"Плейлист «{title}» завершён. Добавлено треков: {len(added_ids)}")
+        elif not dry_run:
+            log(f"Плейлист «{title}»: подходящих треков не найдено.")
 
 
 def run(token, arl, liked, playlists, dry_run):
     try:
         yandex, deezer = Yandex(token), Deezer(arl)
+        progress = load_progress() if not dry_run else {"liked_done": [], "playlists": {}}
         log("Оба аккаунта подключены." + (" Пробный режим: в Deezer ничего не меняется." if dry_run else ""))
+        if not dry_run:
+            log("Прогресс сохраняется в transfer_progress.json. При повторном запуске обработанные позиции будут пропущены.")
         if liked:
-            ids = match_all(deezer, "Мне нравится", yandex.liked())
-            if not dry_run:
-                # Яндекс отдаёт новые треки первыми, поэтому добавляем с конца.
-                for n, track_id in enumerate(reversed(ids), 1):
-                    deezer.like(track_id)
-                    time.sleep(0.2)
-                    if n % 50 == 0 or n == len(ids):
-                        log(f"Добавлено в избранное: {n} из {len(ids)}")
+            tracks = yandex.liked()
+            transfer_likes(deezer, tracks, dry_run, progress)
         if playlists:
-            for title, tracks in yandex.playlists():
-                ids = match_all(deezer, title, tracks)
-                if ids and not dry_run:
-                    deezer.create_playlist(title, ids)
-                    log(f"Создан плейлист «{title}»")
+            transfer_playlists(deezer, list(yandex.playlists()), dry_run, progress)
         log("Готово.")
     except TransferError as e:
         log(f"Остановлено: {e}")
-    except Exception as e:  # неожиданный формат ответа и т. п.
+    except Exception as e:
         log(f"Остановлено из-за непредвиденной ошибки: {type(e).__name__}: {e}")
     finally:
         state["running"] = False
@@ -279,7 +356,8 @@ label{display:block}
 <label>Cookie ARL из Deezer<input type="password" id="arl" required></label>
 <label><input type="checkbox" id="liked" checked> Треки «Мне нравится»</label>
 <label><input type="checkbox" id="playlists" checked> Мои плейлисты</label>
-<label><input type="checkbox" id="dry" checked> Пробный режим (только поиск, без изменений)</label>
+<label><input type="checkbox" id="dry"> Пробный режим (только поиск, без изменений)</label>
+<p><small>По умолчанию выполняется реальный перенос. Прогресс сохраняется в transfer_progress.json рядом с программой.</small></p>
 <p><button id="go">Запустить</button></p></form>
 <pre id="log"></pre>
 <p><a id="report" href="/report.csv?key=__KEY__" hidden>Скачать отчёт (CSV)</a></p>
